@@ -174,11 +174,11 @@ const TRACKS = [
   { src: 'media/music/8-serdce-vremya.mp3', title: 'Сердце & Время',          artist: 'OG Buda' },
 ];
 const audio = $('#audio'), player = $('#player'), plList = $('#plList');
-const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
 const blobMap = new Map(), blobPending = new Map();
 let cur = 0, loadGen = 0, wantPlay = false, duckedByVideo = false;
-let unlocking = false, recovering = false, recoveryCount = 0;
-let lastPos = 0, lastAdvanceAt = performance.now();
+let unlocking = false, recovering = false;
+let lastPos = 0, lastAdvanceAt = performance.now(), lastDataAt = performance.now();
+let startedOk = false, lastBuf = 0;
 let audioPrefetched0 = false, onTrack0Prefetched = null;
 
 function trackMime(src) { return src.endsWith('.mp4') ? 'audio/mp4' : 'audio/mpeg'; }
@@ -203,7 +203,7 @@ function prefetchTrack(idx) {
   const src = TRACKS[n].src;
   if (blobMap.has(src)) return Promise.resolve(blobMap.get(src));
   if (blobPending.has(src)) return blobPending.get(src);
-  const p = fetch(src)
+  const p = fetch(src, n === 0 ? { priority: 'high' } : undefined)
     .then(r => { if (!r.ok) throw new Error(r.status); return r.blob(); })
     .then(raw => {
       const mime = trackMime(src);
@@ -211,6 +211,9 @@ function prefetchTrack(idx) {
       const url = URL.createObjectURL(blob);
       blobMap.set(src, url);
       pruneBlobs([cur, cur + 1, cur - 1, 0]);
+      if (n === cur && !opened && !unlocking && audio.paused && !sameUrl(audio.src, url)) {
+        setSrc(url);
+      }
       if (n === 0 && !audioPrefetched0) {
         audioPrefetched0 = true;
         if (onTrack0Prefetched) { const cb = onTrack0Prefetched; onTrack0Prefetched = null; cb(); }
@@ -274,6 +277,18 @@ function setMeta(t) {
     });
   } catch (e) {}
 }
+/* ---------- source & clocks ---------- */
+/* Playback never waits for a whole download: the <audio> streams the file straight away and the
+   fetched blob is only a safety net (instant next track, instant recovery if the stream stalls). */
+const trackUrl = i => blobMap.get(TRACKS[i].src) || TRACKS[i].src;
+function touchClocks() { lastAdvanceAt = lastDataAt = performance.now(); }
+function setSrc(url) {            // (re)loading a source: what we knew about the previous one is void
+  audio.src = url;
+  lastPos = 0; startedOk = false; lastBuf = 0;
+  touchClocks();
+}
+const bufferedEnd = () => { try { const b = audio.buffered; return b.length ? b.end(b.length - 1) : 0; } catch (e) { return 0; } };
+
 function playAudioElement(resumeAt) {
   const g = loadGen;
   const seekIfNeeded = () => {
@@ -286,82 +301,87 @@ function playAudioElement(resumeAt) {
     if (audio.readyState >= 1) seekIfNeeded();
     else audio.addEventListener('loadedmetadata', seekIfNeeded, { once: true });
   }
+  cancelFade(audio);
   audio.muted = false;
   audio.loop = false;
-  audio.volume = (duckedByVideo || soundVideo) ? 0 : (canFade ? 0 : 1);
-  lastAdvanceAt = performance.now();
+  audio.volume = (duckedByVideo || soundVideo) ? 0 : (canFade ? 0.85 : 1);
+  touchClocks();
   const pr = audio.play();
   if (pr && pr.then) {
     pr.then(() => {
       if (g !== loadGen) return;
       recovering = false;
-      lastAdvanceAt = performance.now();
-      if (!audio.paused) uiPlaying();
-    }).catch(() => {
-      if (g !== loadGen) return;
+      if (!audio.paused) { uiPlaying(); fadeIn(); }
+    }).catch(err => {
+      if (g !== loadGen || (err && err.name === 'AbortError')) return;   // we swapped the source under it
       recovering = false;
       if (opened && wantPlay && !duckedByVideo) player.classList.add('need-tap');
     });
   }
 }
-
-async function recoverAudio(force = false) {
+function fadeIn() {
+  if (duckedByVideo || soundVideo || fadeRaf.has(audio) || audio.volume >= .99) return;
+  fadeVol(audio, 1, 140);
+}
+function onStarted() {            // the track is really sounding: only now spend bandwidth on backups
+  startedOk = true;
+  prefetchTrack(cur).then(() => prefetchTrack(cur + 1));   // copy of what's playing + next track ready to go
+}
+function takeBlobIfFaster() {     // download finished while the stream is still buffering → the copy starts sooner
+  const cached = blobMap.get(TRACKS[cur].src);
+  if (startedOk || audio.readyState >= 3 || !cached || sameUrl(audio.src, cached)) return false;
+  setSrc(cached);
+  return true;
+}
+async function recoverStall() {   // playback stopped and no data is coming → move onto the downloaded copy
   if (!opened || !wantPlay || duckedByVideo || unlocking || recovering) return;
-  if (recoveryCount >= 4 && !force) return;
-  const g = loadGen;
-  const t = TRACKS[cur];
-  const resumeAt = audio.currentTime || lastPos || 0;
+  const g = loadGen, t = TRACKS[cur];
+  const stalledAt = audio.currentTime, resumeAt = stalledAt || lastPos || 0;
   recovering = true;
-  recoveryCount++;
   try {
-    const cached = blobMap.get(t.src) || await prefetchTrack(cur);
-    if (g !== loadGen || !wantPlay || duckedByVideo) { recovering = false; return; }
-    const nextUrl = cached || t.src;
-    if (force || !sameUrl(audio.src, nextUrl) || audio.error || audio.readyState < 2) {
-      audio.src = nextUrl;
+    const url = blobMap.get(t.src) || await prefetchTrack(cur);
+    if (g !== loadGen) return;
+    // the stream came back to life while the download was finishing → leave it alone
+    if (!wantPlay || duckedByVideo || !url || (!audio.error && audio.currentTime !== stalledAt)) {
+      recovering = false;
+      return;
     }
+    setSrc(url);
     playAudioElement(resumeAt);
   } catch (e) {
     recovering = false;
   }
 }
+function resumePlayback() {       // the browser paused us (tab/app went away) → continue where we left off
+  if (audio.error || audio.readyState < 2) setSrc(trackUrl(cur));
+  playAudioElement(lastPos);
+}
 
 function loadTrack(i, autoplay) {
   loadGen++;
   recovering = false;
-  recoveryCount = 0;
   cur = ((i % TRACKS.length) + TRACKS.length) % TRACKS.length;
   const t = TRACKS[cur];
-  lastPos = 0;
-  lastAdvanceAt = performance.now();
   $('#plTitle').textContent = t.title;
   $('#plArtist').textContent = t.artist;
   $('#plBar').style.transform = 'scaleX(0)';
   renderList(); setMeta(t);
 
-  const blobUrl = blobMap.get(t.src);
   if (autoplay) {
+    setSrc(trackUrl(cur));
     wantPlay = true;
     duckedByVideo = false;
     resumeMusic = false;
-    audio.src = blobUrl || t.src;
     playAudioElement(0);
-    if (blobUrl) prefetchTrack(cur + 1);
-    else prefetchTrack(cur).then(() => { if (TRACKS[cur] === t) prefetchTrack(cur + 1); });
   } else {
     wantPlay = false;
-    if (blobUrl) {
-      if (!unlocking && audio.paused) audio.src = blobUrl;
-      prefetchTrack(cur + 1);
-    } else {
-      prefetchTrack(cur).then(url => {
-        if (url && TRACKS[cur] === t && !opened && !unlocking && audio.paused) audio.src = url;
-        if (TRACKS[cur] === t) prefetchTrack(cur + 1);
-      });
-    }
+    const cached = blobMap.get(t.src);
+    if (cached) setSrc(cached);
   }
 }
+audio.preload = 'none';
 loadTrack(0, false);
+prefetchTrack(0);
 
 audio.addEventListener('ended', () => {
   if (!opened || unlocking) return;
@@ -371,57 +391,60 @@ function uiPlaying() {
   player.classList.add('playing'); player.classList.remove('need-tap');
   $('#playIcon').setAttribute('href', '#i-pause');
   fadingOutAudio = false;
-  fadeVol(audio, 1, 520);
   if (soundVideo) { resumeMusic = false; setSound(soundVideo, false, false); }
 }
 audio.addEventListener('play', () => { if (opened && !unlocking && !audio.muted) uiPlaying(); });
 audio.addEventListener('playing', () => {
   if (unlocking) return;
   recovering = false;
-  lastAdvanceAt = performance.now();
+  touchClocks();
+  fadeIn();
+  onStarted();
 });
 audio.addEventListener('pause', () => {
-  if (unlocking || recovering) return;
+  if (unlocking || (recovering && wantPlay)) return;
   player.classList.remove('playing');
   $('#playIcon').setAttribute('href', '#i-play');
 });
 audio.addEventListener('timeupdate', () => {
   if (unlocking) return;
   if (audio.currentTime !== lastPos || audio.paused) {
-    if (audio.currentTime > lastPos + 1.5) recoveryCount = 0;
     lastPos = audio.currentTime;
-    lastAdvanceAt = performance.now();
+    touchClocks();
   }
   if (audio.duration) $('#plBar').style.transform = `scaleX(${audio.currentTime / audio.duration})`;
+});
+audio.addEventListener('progress', () => {   // bytes are still arriving → whatever is loading isn't stuck
+  if (unlocking) return;
+  const b = bufferedEnd();
+  if (b > lastBuf) { lastBuf = b; lastDataAt = performance.now(); }
 });
 ['stalled', 'waiting'].forEach(ev => audio.addEventListener(ev, () => {
   if (!opened || !wantPlay || duckedByVideo || unlocking || recovering) return;
   const cached = blobMap.get(TRACKS[cur].src);
-  if (cached && !sameUrl(audio.src, cached)) recoverAudio(true);
+  if (cached && !sameUrl(audio.src, cached)) recoverStall();   // copy is downloaded → hop onto it right away
 }));
 audio.addEventListener('error', () => {
   if (!opened || !wantPlay || duckedByVideo || unlocking) return;
-  recoverAudio(true);
+  recoverStall();
 });
 setInterval(() => {
   if (!opened || !wantPlay || duckedByVideo || unlocking || recovering || document.hidden) return;
-  const now = performance.now();
-  const cached = blobMap.get(TRACKS[cur].src);
-  const stuckPos = !audio.paused && audio.currentTime === lastPos && now - lastAdvanceAt > 2000;
-  const readyUpgrade = cached && !sameUrl(audio.src, cached) && now - lastAdvanceAt > 1200;
-  if (audio.error || stuckPos || readyUpgrade) recoverAudio(true);
+  if (audio.error) { recoverStall(); return; }
+  if (audio.paused) return;   // the browser stopped us → visibilitychange / a tap on play picks it up
+  if (takeBlobIfFaster()) { playAudioElement(0); return; }   // still buffering, but the download is done by now
+  if (performance.now() - lastDataAt > 2500) recoverStall();   // neither the playhead nor the buffer moves
 }, 1000);
 document.addEventListener('visibilitychange', () => {
-  lastAdvanceAt = performance.now();
+  touchClocks();
   if (!document.hidden && opened && wantPlay && !duckedByVideo && audio.paused && !unlocking && !player.classList.contains('need-tap')) {
-    recoverAudio(false);
+    resumePlayback();
   }
 });
 $('#playBtn').addEventListener('click', () => {
   if (audio.paused) {
-    wantPlay = true; duckedByVideo = false; resumeMusic = false; recoveryCount = 0;
-    const t = TRACKS[cur], cached = blobMap.get(t.src);
-    if (!audio.src || sameUrl(audio.src, SILENT_WAV)) audio.src = cached || t.src;
+    wantPlay = true; duckedByVideo = false; resumeMusic = false;
+    if (!audio.src) setSrc(trackUrl(cur));
     playAudioElement();
   } else {
     wantPlay = false; cancelFade(audio); fadingOutAudio = false; audio.pause(); audio.volume = 1;
@@ -467,14 +490,13 @@ function unlockAudio() {
   if (unlocked) return;
   unlocked = true;
   unlocking = true;
-  const t = TRACKS[cur];
-  const cached = blobMap.get(t.src);
+  const cached = blobMap.get(TRACKS[cur].src);
   if (cached) {
     audio.loop = false;
-    if (!sameUrl(audio.src, cached)) audio.src = cached;
+    if (!sameUrl(audio.src, cached)) setSrc(cached);
   } else {
     audio.loop = true;
-    audio.src = SILENT_WAV;
+    setSrc(SILENT_WAV);   // 0ms gesture unlock without competing against prefetchTrack(0)
   }
   audio.muted = true;
   const pr = audio.play();
@@ -487,7 +509,7 @@ function unlockAudio() {
     audio.muted = false;
     unlocking = false;
     const readyNow = blobMap.get(TRACKS[cur].src);
-    if (!opened && readyNow && !sameUrl(audio.src, readyNow)) audio.src = readyNow;
+    if (!opened && readyNow && !sameUrl(audio.src, readyNow)) setSrc(readyNow);
   }).catch(() => {
     unlocked = false;
     unlocking = false;
@@ -561,29 +583,19 @@ function openSite() {
   if (opened) return;
   fitHeroName();
   opened = true; holding = false; unlocking = false;
-  wantPlay = true; duckedByVideo = false; recoveryCount = 0;
+  wantPlay = true; duckedByVideo = false;
   vibrate([30, 40, 70]);
   const r = gateHeart.getBoundingClientRect();
   burst(r.left + r.width / 2, r.top + r.height / 2, 28, 170);
-  const t = TRACKS[cur], cached = blobMap.get(t.src);
-  const g = loadGen;
-  if (cached) {
-    if (!sameUrl(audio.src, cached)) audio.src = cached;
-    playAudioElement(0);
-    prefetchTrack(cur + 1);
-  } else {
-    Promise.race([prefetchTrack(cur), new Promise(res => setTimeout(res, 900))]).then(url => {
-      if (g !== loadGen || !wantPlay || duckedByVideo) return;
-      const ready = blobMap.get(t.src) || url;
-      const nextUrl = ready || t.src;
-      if (!sameUrl(audio.src, nextUrl)) audio.src = nextUrl;
-      playAudioElement(0);
-      if (ready) prefetchTrack(cur + 1);
-      else prefetchTrack(cur).then(() => { if (TRACKS[cur] === t) prefetchTrack(cur + 1); });
-    });
-  }
+  const ready = blobMap.get(TRACKS[cur].src);
+  const target = ready || TRACKS[cur].src;
+  if (!sameUrl(audio.src, target)) setSrc(target);
+  playAudioElement(0);            // starts right away from RAM blob (or direct stream if still downloading)
+
   gate.classList.add('open');
   document.body.classList.remove('locked');
+  scrollTo(0, 0);
+  armVideos();
   setTimeout(() => document.body.classList.add('go'), 80);
   setTimeout(() => gate.remove(), 1300);
   setTimeout(walk, 9000);
@@ -594,8 +606,7 @@ function retryBlockedAudio(e) {
   if (!opened || !wantPlay || duckedByVideo || unlocking || recovering) return;
   if (e && e.target && e.target.closest && e.target.closest('.player')) return;
   if (!player.classList.contains('need-tap') && !audio.paused) return;
-  const t = TRACKS[cur], cached = blobMap.get(t.src);
-  if (!audio.src || sameUrl(audio.src, SILENT_WAV)) audio.src = cached || t.src;
+  if (!audio.src) setSrc(trackUrl(cur));
   unlocked = true;
   playAudioElement();
 }
@@ -917,40 +928,59 @@ function nudgeCompare() {
 /* ============================================================
    VIDEOS
    ============================================================ */
-let soundVideo = null, resumeMusic = false, fadingOutAudio = false;
+let soundVideo = null, resumeMusic = false, fadingOutAudio = false, vidsArmed = false;
 const vids = $$('video.vid');
 const loadedVids = new Set();
+function applyPoster(v) {
+  if (v && v.dataset.poster && !v.poster) v.poster = v.dataset.poster;
+}
 function recycleFarVids(keep) {
-  if (loadedVids.size <= 10) return;
+  if (loadedVids.size <= 8) return;
   for (const ov of [...loadedVids]) {
-    if (loadedVids.size <= 10) break;
+    if (loadedVids.size <= 8) break;
     if (ov === keep || ov === soundVideo) continue;
     const r = ov.getBoundingClientRect();
-    if (r.bottom < -2200 || r.top > innerHeight + 2200) {
+    if (r.bottom < -1800 || r.top > innerHeight + 1800) {
+      applyPoster(ov);
       ov.pause();
       ov.removeAttribute('src');
       try { ov.load(); } catch (e) {}
       delete ov.dataset.loaded;
       loadedVids.delete(ov);
-      vidPreObserver.observe(ov);
+      if (vidsArmed) vidPreObserver.observe(ov);
     }
   }
 }
-function ensureVid(v) {
-  if (!v || v.dataset.loaded) return;
+function ensureVid(v, forPlay = false) {
+  if (!v) return;
+  applyPoster(v);
+  if (v.dataset.loaded) {
+    if (forPlay && v.preload !== 'auto') v.preload = 'auto';
+    return;
+  }
   const src = v.dataset.src;
   if (!src) return;
   v.dataset.loaded = '1';
-  v.preload = 'metadata';
+  v.preload = forPlay ? 'auto' : 'metadata';
   v.src = src;
   try { v.load(); } catch (e) {}
   loadedVids.add(v);
   recycleFarVids(v);
 }
+function armVideos() {
+  if (vidsArmed) return;
+  vidsArmed = true;
+  vids.forEach(v => {
+    posterObserver.observe(v);
+    const reel = v.closest('.reel');
+    if (reel && reel.previousElementSibling && reel.previousElementSibling.previousElementSibling) return;
+    vidPreObserver.observe(v);
+  });
+}
 function setSound(v, on, resume = true) {
   const box = v.parentElement, btn = $('.snd', box);
   if (on) {
-    ensureVid(v);
+    ensureVid(v, true);
     if (soundVideo && soundVideo !== v) setSound(soundVideo, false, false);
     soundVideo = v;
     if (!audio.paused && !fadingOutAudio) {
@@ -999,22 +1029,24 @@ function setSound(v, on, resume = true) {
   $('use', btn).setAttribute('href', active ? '#i-sound-on' : '#i-sound-off');
   btn.classList.toggle('on', active);
 }
+const posterObserver = new IntersectionObserver(es => es.forEach(e => {
+  if (e.isIntersecting) { applyPoster(e.target); posterObserver.unobserve(e.target); }
+}), { rootMargin: '1400px 0px 1400px 400px' });
 const vidPreObserver = new IntersectionObserver(es => es.forEach(e => {
-  if (e.isIntersecting) { ensureVid(e.target); vidPreObserver.unobserve(e.target); }
-}), { rootMargin: '900px 0px 900px 250px' });
+  if (e.isIntersecting) { ensureVid(e.target, false); vidPreObserver.unobserve(e.target); }
+}), { rootMargin: '520px 0px 520px 60px' });
 const vio = new IntersectionObserver(es => es.forEach(e => {
   const v = e.target;
   const ttCard = v.closest('.tt-card');
   if (e.isIntersecting && e.intersectionRatio >= .6) {
     if (ttCard && !ttCard.classList.contains('active')) return;
-    ensureVid(v); v.play().catch(() => {});
+    ensureVid(v, true); v.play().catch(() => {});
   } else {
     if (soundVideo === v) setSound(v, false, true);
     v.pause();
   }
 }), { threshold: [0, .6] });
 vids.forEach(v => {
-  vidPreObserver.observe(v);
   vio.observe(v);
   const box = v.parentElement, bar = $('.vbar', box);
   v.addEventListener('timeupdate', () => { if (v.duration) bar.style.width = (v.currentTime / v.duration * 100) + '%'; });
@@ -1057,9 +1089,9 @@ $$('[data-reels]').forEach(sec => {
       idx = i;
       dots.forEach((d, k) => d.classList.toggle('on', k === i));
       reelVids.forEach((rv, k) => {
-        if (k === i) { ensureVid(rv); rv.play().catch(() => {}); }
+        if (k === i) { ensureVid(rv, true); rv.play().catch(() => {}); }
         else {
-          if (k === i + 1) ensureVid(rv);
+          if (k === i + 1) ensureVid(rv, false);
           rv.pause(); if (soundVideo === rv) setSound(rv, false, true);
         }
       });
@@ -1094,9 +1126,11 @@ $$('[data-switcher]').forEach(sw => {
     const keepSound = soundVideo === v;
     if (bar) bar.style.width = '0%';
     if (tc) tc.textContent = '00:00';
+    const thumb = $('img', btn);
+    if (thumb && thumb.src) v.poster = thumb.src;
     v.dataset.src = btn.dataset.swSrc;
     delete v.dataset.loaded;
-    ensureVid(v);
+    ensureVid(v, true);
     v.muted = !keepSound;
     if (keepSound) v.volume = 1;
     v.play().catch(() => {});
@@ -1150,8 +1184,8 @@ $$('[data-tt-deck]').forEach(block => {
     if (numEl) numEl.textContent = +ttCards[0].dataset.i + 1;
     if (autoPlayFront) {
       const fv = $('video.vid', ttCards[0]);
-      if (fv) { ensureVid(fv); fv.play().catch(() => {}); }
-      if (ttCards[1]) { const nv = $('video.vid', ttCards[1]); if (nv) ensureVid(nv); }
+      if (fv) { ensureVid(fv, true); fv.play().catch(() => {}); }
+      if (ttCards[1]) { const nv = $('video.vid', ttCards[1]); if (nv) ensureVid(nv, false); }
     }
   }
   syncTT(false);
@@ -1643,6 +1677,7 @@ function offsetIn(el) {
   return { x, y };
 }
 function buildThread() {
+  if (!opened) return;
   const W = main.clientWidth, H = main.scrollHeight;
   const knots = $$('[data-knot]').map((el, i) => {
     const o = offsetIn(el);
