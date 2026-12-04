@@ -174,7 +174,54 @@ const TRACKS = [
   { src: 'media/music/8-serdce-vremya.mp3', title: 'Сердце & Время',          artist: 'OG Buda' },
 ];
 const audio = $('#audio'), player = $('#player'), plList = $('#plList');
-let cur = 0;
+const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+const blobMap = new Map(), blobPending = new Map();
+let cur = 0, loadGen = 0, wantPlay = false, duckedByVideo = false;
+let unlocking = false, recovering = false, recoveryCount = 0;
+let lastPos = 0, lastAdvanceAt = performance.now();
+let audioPrefetched0 = false, onTrack0Prefetched = null;
+
+function trackMime(src) { return src.endsWith('.mp4') ? 'audio/mp4' : 'audio/mpeg'; }
+function sameUrl(a, b) {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  try { return new URL(a, location.href).href === new URL(b, location.href).href; }
+  catch (e) { return false; }
+}
+function pruneBlobs(keepIndices) {
+  if (blobMap.size <= 5) return;
+  const keepSrcs = new Set(keepIndices.map(k => TRACKS[((k % TRACKS.length) + TRACKS.length) % TRACKS.length].src));
+  for (const [src, url] of blobMap.entries()) {
+    if (blobMap.size <= 5) break;
+    if (keepSrcs.has(src) || sameUrl(audio.src, url)) continue;
+    try { URL.revokeObjectURL(url); } catch (e) {}
+    blobMap.delete(src);
+  }
+}
+function prefetchTrack(idx) {
+  const n = ((idx % TRACKS.length) + TRACKS.length) % TRACKS.length;
+  const src = TRACKS[n].src;
+  if (blobMap.has(src)) return Promise.resolve(blobMap.get(src));
+  if (blobPending.has(src)) return blobPending.get(src);
+  const p = fetch(src)
+    .then(r => { if (!r.ok) throw new Error(r.status); return r.blob(); })
+    .then(raw => {
+      const mime = trackMime(src);
+      const blob = (raw.type && raw.type.startsWith('audio/')) ? raw : new Blob([raw], { type: mime });
+      const url = URL.createObjectURL(blob);
+      blobMap.set(src, url);
+      pruneBlobs([cur, cur + 1, cur - 1, 0]);
+      if (n === 0 && !audioPrefetched0) {
+        audioPrefetched0 = true;
+        if (onTrack0Prefetched) { const cb = onTrack0Prefetched; onTrack0Prefetched = null; cb(); }
+      }
+      return url;
+    })
+    .catch(() => null)
+    .finally(() => blobPending.delete(src));
+  blobPending.set(src, p);
+  return p;
+}
 
 /* ---------- smooth volume crossfade ---------- */
 const fadeRaf = new WeakMap();
@@ -227,22 +274,99 @@ function setMeta(t) {
     });
   } catch (e) {}
 }
-function loadTrack(i, autoplay) {
-  cur = (i + TRACKS.length) % TRACKS.length;
+function playAudioElement(resumeAt) {
+  const g = loadGen;
+  const seekIfNeeded = () => {
+    if (g !== loadGen) return;
+    if (typeof resumeAt === 'number' && resumeAt > 0.2) {
+      try { audio.currentTime = resumeAt; } catch (e) {}
+    }
+  };
+  if (typeof resumeAt === 'number' && resumeAt > 0.2) {
+    if (audio.readyState >= 1) seekIfNeeded();
+    else audio.addEventListener('loadedmetadata', seekIfNeeded, { once: true });
+  }
+  audio.muted = false;
+  audio.loop = false;
+  audio.volume = (duckedByVideo || soundVideo) ? 0 : (canFade ? 0 : 1);
+  lastAdvanceAt = performance.now();
+  const pr = audio.play();
+  if (pr && pr.then) {
+    pr.then(() => {
+      if (g !== loadGen) return;
+      recovering = false;
+      lastAdvanceAt = performance.now();
+      if (!audio.paused) uiPlaying();
+    }).catch(() => {
+      if (g !== loadGen) return;
+      recovering = false;
+      if (opened && wantPlay && !duckedByVideo) player.classList.add('need-tap');
+    });
+  }
+}
+
+async function recoverAudio(force = false) {
+  if (!opened || !wantPlay || duckedByVideo || unlocking || recovering) return;
+  if (recoveryCount >= 4 && !force) return;
+  const g = loadGen;
   const t = TRACKS[cur];
-  audio.src = t.src;
+  const resumeAt = audio.currentTime || lastPos || 0;
+  recovering = true;
+  recoveryCount++;
+  try {
+    const cached = blobMap.get(t.src) || await prefetchTrack(cur);
+    if (g !== loadGen || !wantPlay || duckedByVideo) { recovering = false; return; }
+    const nextUrl = cached || t.src;
+    if (force || !sameUrl(audio.src, nextUrl) || audio.error || audio.readyState < 2) {
+      audio.src = nextUrl;
+    }
+    playAudioElement(resumeAt);
+  } catch (e) {
+    recovering = false;
+  }
+}
+
+function loadTrack(i, autoplay) {
+  loadGen++;
+  recovering = false;
+  recoveryCount = 0;
+  cur = ((i % TRACKS.length) + TRACKS.length) % TRACKS.length;
+  const t = TRACKS[cur];
+  lastPos = 0;
+  lastAdvanceAt = performance.now();
   $('#plTitle').textContent = t.title;
   $('#plArtist').textContent = t.artist;
   $('#plBar').style.transform = 'scaleX(0)';
   renderList(); setMeta(t);
+
+  const blobUrl = blobMap.get(t.src);
   if (autoplay) {
-    cancelFade(audio); audio.volume = soundVideo ? 0 : 1;
-    audio.play().catch(() => player.classList.add('need-tap'));
+    wantPlay = true;
+    duckedByVideo = false;
+    resumeMusic = false;
+    audio.src = blobUrl || t.src;
+    playAudioElement(0);
+    if (blobUrl) prefetchTrack(cur + 1);
+    else prefetchTrack(cur).then(() => { if (TRACKS[cur] === t) prefetchTrack(cur + 1); });
+  } else {
+    wantPlay = false;
+    if (blobUrl) {
+      if (!unlocking && audio.paused) audio.src = blobUrl;
+      prefetchTrack(cur + 1);
+    } else {
+      prefetchTrack(cur).then(url => {
+        if (url && TRACKS[cur] === t && !opened && !unlocking && audio.paused) audio.src = url;
+        if (TRACKS[cur] === t) prefetchTrack(cur + 1);
+      });
+    }
   }
 }
 loadTrack(0, false);
 
-audio.addEventListener('ended', () => loadTrack(cur + 1, true));   // loop through the playlist forever
+audio.addEventListener('ended', () => {
+  if (!opened || unlocking) return;
+  loadTrack(cur + 1, true);   // loop through the playlist forever
+});
 function uiPlaying() {
   player.classList.add('playing'); player.classList.remove('need-tap');
   $('#playIcon').setAttribute('href', '#i-pause');
@@ -250,21 +374,63 @@ function uiPlaying() {
   fadeVol(audio, 1, 520);
   if (soundVideo) { resumeMusic = false; setSound(soundVideo, false, false); }
 }
-audio.addEventListener('play', () => { if (opened && !audio.muted) uiPlaying(); });
+audio.addEventListener('play', () => { if (opened && !unlocking && !audio.muted) uiPlaying(); });
+audio.addEventListener('playing', () => {
+  if (unlocking) return;
+  recovering = false;
+  lastAdvanceAt = performance.now();
+});
 audio.addEventListener('pause', () => {
+  if (unlocking || recovering) return;
   player.classList.remove('playing');
   $('#playIcon').setAttribute('href', '#i-play');
 });
 audio.addEventListener('timeupdate', () => {
+  if (unlocking) return;
+  if (audio.currentTime !== lastPos || audio.paused) {
+    if (audio.currentTime > lastPos + 1.5) recoveryCount = 0;
+    lastPos = audio.currentTime;
+    lastAdvanceAt = performance.now();
+  }
   if (audio.duration) $('#plBar').style.transform = `scaleX(${audio.currentTime / audio.duration})`;
 });
+['stalled', 'waiting'].forEach(ev => audio.addEventListener(ev, () => {
+  if (!opened || !wantPlay || duckedByVideo || unlocking || recovering) return;
+  const cached = blobMap.get(TRACKS[cur].src);
+  if (cached && !sameUrl(audio.src, cached)) recoverAudio(true);
+}));
+audio.addEventListener('error', () => {
+  if (!opened || !wantPlay || duckedByVideo || unlocking) return;
+  recoverAudio(true);
+});
+setInterval(() => {
+  if (!opened || !wantPlay || duckedByVideo || unlocking || recovering || document.hidden) return;
+  const now = performance.now();
+  const cached = blobMap.get(TRACKS[cur].src);
+  const stuckPos = !audio.paused && audio.currentTime === lastPos && now - lastAdvanceAt > 2000;
+  const readyUpgrade = cached && !sameUrl(audio.src, cached) && now - lastAdvanceAt > 1200;
+  if (audio.error || stuckPos || readyUpgrade) recoverAudio(true);
+}, 1000);
+document.addEventListener('visibilitychange', () => {
+  lastAdvanceAt = performance.now();
+  if (!document.hidden && opened && wantPlay && !duckedByVideo && audio.paused && !unlocking && !player.classList.contains('need-tap')) {
+    recoverAudio(false);
+  }
+});
 $('#playBtn').addEventListener('click', () => {
-  if (audio.paused) { resumeMusic = false; audio.volume = soundVideo ? 0 : 1; audio.play().catch(() => {}); }
-  else { cancelFade(audio); fadingOutAudio = false; audio.pause(); audio.volume = 1; }
+  if (audio.paused) {
+    wantPlay = true; duckedByVideo = false; resumeMusic = false; recoveryCount = 0;
+    const t = TRACKS[cur], cached = blobMap.get(t.src);
+    if (!audio.src || sameUrl(audio.src, SILENT_WAV)) audio.src = cached || t.src;
+    playAudioElement();
+  } else {
+    wantPlay = false; cancelFade(audio); fadingOutAudio = false; audio.pause(); audio.volume = 1;
+  }
 });
 $('#nextBtn').addEventListener('click', () => loadTrack(cur + 1, true));
 $('#prevBtn').addEventListener('click', () => {
   if (audio.currentTime > 3) {
+    wantPlay = true; duckedByVideo = false; resumeMusic = false;
     audio.currentTime = 0;
     if (soundVideo) audio.volume = 0;
     audio.play().catch(() => {});
@@ -285,8 +451,8 @@ if ('mediaSession' in navigator) {
   try {
     navigator.mediaSession.setActionHandler('nexttrack', () => loadTrack(cur + 1, true));
     navigator.mediaSession.setActionHandler('previoustrack', () => loadTrack(cur - 1, true));
-    navigator.mediaSession.setActionHandler('play', () => audio.play());
-    navigator.mediaSession.setActionHandler('pause', () => audio.pause());
+    navigator.mediaSession.setActionHandler('play', () => { wantPlay = true; duckedByVideo = false; resumeMusic = false; playAudioElement(); });
+    navigator.mediaSession.setActionHandler('pause', () => { wantPlay = false; audio.pause(); });
   } catch (e) {}
 }
 
@@ -300,12 +466,34 @@ let gp = 0, holding = false, lastT = 0, rafG = 0, phase = 0, buzz = 0;
 function unlockAudio() {
   if (unlocked) return;
   unlocked = true;
+  unlocking = true;
+  const t = TRACKS[cur];
+  const cached = blobMap.get(t.src);
+  if (cached) {
+    audio.loop = false;
+    if (!sameUrl(audio.src, cached)) audio.src = cached;
+  } else {
+    audio.loop = true;
+    audio.src = SILENT_WAV;
+  }
   audio.muted = true;
   const pr = audio.play();
   if (pr && pr.then) pr.then(() => {
-    if (!opened) { audio.pause(); audio.currentTime = 0; }
+    if (!opened) {
+      audio.pause();
+      if (audio.currentTime > 0.08) try { audio.currentTime = 0; } catch (e) {}
+    }
+    audio.loop = false;
     audio.muted = false;
-  }).catch(() => { unlocked = false; audio.muted = false; });
+    unlocking = false;
+    const readyNow = blobMap.get(TRACKS[cur].src);
+    if (!opened && readyNow && !sameUrl(audio.src, readyNow)) audio.src = readyNow;
+  }).catch(() => {
+    unlocked = false;
+    unlocking = false;
+    audio.loop = false;
+    audio.muted = false;
+  });
 }
 function drawWave() {
   const y = -1 + 31 * (1 - gp), amp = gp > 0 && gp < 1 ? 1.1 : 0;
@@ -372,13 +560,28 @@ if (document.fonts && document.fonts.ready) document.fonts.ready.then(fitHeroNam
 function openSite() {
   if (opened) return;
   fitHeroName();
-  opened = true; holding = false;
+  opened = true; holding = false; unlocking = false;
+  wantPlay = true; duckedByVideo = false; recoveryCount = 0;
   vibrate([30, 40, 70]);
   const r = gateHeart.getBoundingClientRect();
   burst(r.left + r.width / 2, r.top + r.height / 2, 28, 170);
-  audio.muted = false;
-  try { audio.currentTime = 0; } catch (e) {}
-  audio.play().then(() => { if (!audio.paused) uiPlaying(); }).catch(() => player.classList.add('need-tap'));
+  const t = TRACKS[cur], cached = blobMap.get(t.src);
+  const g = loadGen;
+  if (cached) {
+    if (!sameUrl(audio.src, cached)) audio.src = cached;
+    playAudioElement(0);
+    prefetchTrack(cur + 1);
+  } else {
+    Promise.race([prefetchTrack(cur), new Promise(res => setTimeout(res, 900))]).then(url => {
+      if (g !== loadGen || !wantPlay || duckedByVideo) return;
+      const ready = blobMap.get(t.src) || url;
+      const nextUrl = ready || t.src;
+      if (!sameUrl(audio.src, nextUrl)) audio.src = nextUrl;
+      playAudioElement(0);
+      if (ready) prefetchTrack(cur + 1);
+      else prefetchTrack(cur).then(() => { if (TRACKS[cur] === t) prefetchTrack(cur + 1); });
+    });
+  }
   gate.classList.add('open');
   document.body.classList.remove('locked');
   setTimeout(() => document.body.classList.add('go'), 80);
@@ -387,13 +590,22 @@ function openSite() {
   requestAnimationFrame(() => { buildThread(); revealCheck(); });
 }
 
-/* tap anywhere = little hearts (+ retry blocked autoplay on first tap if needed) */
+function retryBlockedAudio(e) {
+  if (!opened || !wantPlay || duckedByVideo || unlocking || recovering) return;
+  if (e && e.target && e.target.closest && e.target.closest('.player')) return;
+  if (!player.classList.contains('need-tap') && !audio.paused) return;
+  const t = TRACKS[cur], cached = blobMap.get(t.src);
+  if (!audio.src || sameUrl(audio.src, SILENT_WAV)) audio.src = cached || t.src;
+  unlocked = true;
+  playAudioElement();
+}
+
+/* tap anywhere = little hearts (+ retry blocked autoplay if still locked until finger lift) */
+['pointerup', 'touchend'].forEach(ev => document.addEventListener(ev, retryBlockedAudio, { passive: true }));
 document.addEventListener('pointerdown', e => {
   if (!opened) return;
-  if (player.classList.contains('need-tap') && !e.target.closest('.player')) {
-    audio.play().then(() => uiPlaying()).catch(() => {});
-  }
-  if (e.target.closest('button,a,.stack,.compare,#scratch,.pet-cat,.reels,.screen-frame,.lb,.player,.polaroid,.phone-body,.peek,.sleepy')) return;
+  retryBlockedAudio(e);
+  if (e.target.closest('button,a,.stack,.compare,#scratch,.pet-cat,.reels,.screen-frame,.switcher,.tt-block,.im-cell,.kiss-card,.lb,.player,.polaroid,.phone-body,.peek,.sleepy')) return;
   burst(e.clientX, e.clientY, 6, 60);
 });
 
@@ -629,6 +841,24 @@ addEventListener('keydown', e => {
   if (e.key === 'ArrowLeft') stepLB(-1);
 });
 
+const kissCard = $('#kissCard');
+if (kissCard) {
+  const kissCap = $('#kissCap'), kissPillTxt = $('.kiss-pill span', kissCard);
+  const imgA = $('.kiss-a', kissCard), imgB = $('.kiss-b', kissCard);
+  $('.kiss-zoom', kissCard).addEventListener('click', e => {
+    e.stopPropagation();
+    openLB(kissCard.classList.contains('kissed') ? imgB : imgA);
+  });
+  kissCard.addEventListener('click', e => {
+    const on = kissCard.classList.toggle('kissed');
+    kissCap.textContent = on ? 'цём тебя миленькую 🖤' : 'мы в зеркале';
+    if (kissPillTxt) kissPillTxt.textContent = on ? 'ещё цём?' : 'тапни для цёма';
+    const r = kissCard.getBoundingClientRect();
+    burst(e.clientX || (r.left + r.width * .52), on ? (r.top + r.height * .32) : e.clientY, on ? 12 : 6, 75);
+    vibrate(12);
+  });
+}
+
 /* ============================================================
    COMPARE (рядом с нашим пляжиком)
    ============================================================ */
@@ -689,13 +919,43 @@ function nudgeCompare() {
    ============================================================ */
 let soundVideo = null, resumeMusic = false, fadingOutAudio = false;
 const vids = $$('video.vid');
+const loadedVids = new Set();
+function recycleFarVids(keep) {
+  if (loadedVids.size <= 10) return;
+  for (const ov of [...loadedVids]) {
+    if (loadedVids.size <= 10) break;
+    if (ov === keep || ov === soundVideo) continue;
+    const r = ov.getBoundingClientRect();
+    if (r.bottom < -2200 || r.top > innerHeight + 2200) {
+      ov.pause();
+      ov.removeAttribute('src');
+      try { ov.load(); } catch (e) {}
+      delete ov.dataset.loaded;
+      loadedVids.delete(ov);
+      vidPreObserver.observe(ov);
+    }
+  }
+}
+function ensureVid(v) {
+  if (!v || v.dataset.loaded) return;
+  const src = v.dataset.src;
+  if (!src) return;
+  v.dataset.loaded = '1';
+  v.preload = 'metadata';
+  v.src = src;
+  try { v.load(); } catch (e) {}
+  loadedVids.add(v);
+  recycleFarVids(v);
+}
 function setSound(v, on, resume = true) {
   const box = v.parentElement, btn = $('.snd', box);
   if (on) {
+    ensureVid(v);
     if (soundVideo && soundVideo !== v) setSound(soundVideo, false, false);
     soundVideo = v;
     if (!audio.paused && !fadingOutAudio) {
       resumeMusic = true;
+      duckedByVideo = true;
       fadingOutAudio = true;
       fadeVol(audio, 0, 580, () => {
         fadingOutAudio = false;
@@ -703,6 +963,7 @@ function setSound(v, on, resume = true) {
       });
     } else if (fadingOutAudio) {
       resumeMusic = true;
+      duckedByVideo = true;
     }
     cancelFade(v);
     v.volume = canFade ? 0 : 1;
@@ -714,6 +975,8 @@ function setSound(v, on, resume = true) {
       soundVideo = null;
       if (resume && resumeMusic) {
         resumeMusic = false;
+        duckedByVideo = false;
+        lastAdvanceAt = performance.now();
         cancelFade(audio);
         fadingOutAudio = false;
         if (audio.paused) {
@@ -736,18 +999,34 @@ function setSound(v, on, resume = true) {
   $('use', btn).setAttribute('href', active ? '#i-sound-on' : '#i-sound-off');
   btn.classList.toggle('on', active);
 }
+const vidPreObserver = new IntersectionObserver(es => es.forEach(e => {
+  if (e.isIntersecting) { ensureVid(e.target); vidPreObserver.unobserve(e.target); }
+}), { rootMargin: '900px 0px 900px 250px' });
 const vio = new IntersectionObserver(es => es.forEach(e => {
   const v = e.target;
-  if (e.isIntersecting && e.intersectionRatio >= .6) v.play().catch(() => {});
-  else { if (soundVideo === v) setSound(v, false, true); v.pause(); }
+  const ttCard = v.closest('.tt-card');
+  if (e.isIntersecting && e.intersectionRatio >= .6) {
+    if (ttCard && !ttCard.classList.contains('active')) return;
+    ensureVid(v); v.play().catch(() => {});
+  } else {
+    if (soundVideo === v) setSound(v, false, true);
+    v.pause();
+  }
 }), { threshold: [0, .6] });
 vids.forEach(v => {
+  vidPreObserver.observe(v);
   vio.observe(v);
   const box = v.parentElement, bar = $('.vbar', box);
   v.addEventListener('timeupdate', () => { if (v.duration) bar.style.width = (v.currentTime / v.duration * 100) + '%'; });
-  let lastTap = 0, timer = 0;
+  let lastTap = 0, timer = 0, bsx = 0, bsy = 0, boxDragged = false;
+  box.addEventListener('pointerdown', e => { bsx = e.clientX; bsy = e.clientY; boxDragged = false; }, { passive: true });
+  box.addEventListener('pointermove', e => { if (Math.hypot(e.clientX - bsx, e.clientY - bsy) > 10) boxDragged = true; }, { passive: true });
   box.addEventListener('click', e => {
-    if (e.target.closest('.snd')) { clearTimeout(timer); lastTap = 0; setSound(v, soundVideo !== v); return; }
+    if (boxDragged) { boxDragged = false; return; }
+    if (e.target.closest('.snd,.ice-flip')) {
+      if (e.target.closest('.snd')) { clearTimeout(timer); lastTap = 0; setSound(v, soundVideo !== v); }
+      return;
+    }
     const now = Date.now();
     if (now - lastTap < 300) {
       clearTimeout(timer); lastTap = 0;
@@ -763,22 +1042,195 @@ vids.forEach(v => {
     timer = setTimeout(() => setSound(v, soundVideo !== v), 260);
   });
 });
-/* reel dots + active reel sync */
-const reels = $('#reels'), dots = $$('#reelDots i');
-let reelIdx = 0;
-reels.addEventListener('scroll', () => {
-  const first = reels.children[0];
-  const step = first.offsetWidth + 14;
-  const i = clamp(Math.round(reels.scrollLeft / step), 0, dots.length - 1);
-  if (i !== reelIdx) {
-    reelIdx = i;
-    dots.forEach((d, k) => d.classList.toggle('on', k === i));
-    $$('.reel video', reels).forEach((rv, k) => {
-      if (k === i) rv.play().catch(() => {});
-      else { rv.pause(); if (soundVideo === rv) setSound(rv, false, true); }
+/* reel dots + active reel sync across all reel sections */
+$$('[data-reels]').forEach(sec => {
+  const strip = $('.reels', sec), dots = $$('.dots i', sec);
+  if (!strip || !dots.length) return;
+  const reelVids = $$('.reel video', strip);
+  let idx = 0;
+  strip.addEventListener('scroll', () => {
+    const first = strip.children[0];
+    if (!first) return;
+    const step = first.offsetWidth + 14;
+    const i = clamp(Math.round(strip.scrollLeft / step), 0, dots.length - 1);
+    if (i !== idx) {
+      idx = i;
+      dots.forEach((d, k) => d.classList.toggle('on', k === i));
+      reelVids.forEach((rv, k) => {
+        if (k === i) { ensureVid(rv); rv.play().catch(() => {}); }
+        else {
+          if (k === i + 1) ensureVid(rv);
+          rv.pause(); if (soundVideo === rv) setSound(rv, false, true);
+        }
+      });
+    }
+  }, { passive: true });
+});
+
+/* multi-take video switchers (camcorder filmstrip, concert stage, ice cinema) */
+$$('[data-switcher]').forEach(sw => {
+  const stage = $('.sw-stage', sw), v = $('video.vid', sw), cap = $('.sw-cap', sw), num = $('.sw-num', sw), bar = $('.vbar', sw);
+  const tc = $('.sw-tc', sw), flipBtn = $('[data-ice-flip]', sw);
+  const items = $$('.sw-item', sw);
+  if (!v || !items.length) return;
+  let curIdx = 0;
+  const numPrefix = num && num.textContent.includes('кадр') ? 'кадр ' : '';
+  if (tc) {
+    v.addEventListener('timeupdate', () => {
+      const s = Math.floor(v.currentTime || 0);
+      tc.textContent = `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
     });
   }
-}, { passive: true });
+  function selectIdx(next) {
+    const idx = ((next % items.length) + items.length) % items.length;
+    if (idx === curIdx && items[idx].classList.contains('on')) return;
+    curIdx = idx;
+    const btn = items[idx];
+    items.forEach((b, k) => b.classList.toggle('on', k === idx));
+    if (num) num.textContent = `${numPrefix}${idx + 1} / ${items.length}`;
+    if (flipBtn) { const sp = $('span', flipBtn); if (sp) sp.textContent = `${idx + 1} / ${items.length}`; }
+    if (cap) cap.textContent = btn.dataset.swCap || '';
+    if (btn.dataset.swGlow) sw.style.setProperty('--stage-glow', btn.dataset.swGlow);
+    const keepSound = soundVideo === v;
+    if (bar) bar.style.width = '0%';
+    if (tc) tc.textContent = '00:00';
+    v.dataset.src = btn.dataset.swSrc;
+    delete v.dataset.loaded;
+    ensureVid(v);
+    v.muted = !keepSound;
+    if (keepSound) v.volume = 1;
+    v.play().catch(() => {});
+    vibrate(8);
+  }
+  items.forEach((btn, idx) => btn.addEventListener('click', () => selectIdx(idx)));
+  if (flipBtn) flipBtn.addEventListener('click', e => { e.stopPropagation(); selectIdx(curIdx + 1); });
+  if (stage && items.length > 1) {
+    let sx = 0, sy = 0, down = false;
+    stage.addEventListener('pointerdown', e => {
+      if (e.target.closest('.snd,.ice-flip')) return;
+      down = true; sx = e.clientX; sy = e.clientY;
+    });
+    stage.addEventListener('pointerup', e => {
+      if (!down) return; down = false;
+      const dx = e.clientX - sx, dy = e.clientY - sy;
+      if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+        selectIdx(curIdx + (dx < 0 ? 1 : -1));
+      }
+    });
+    stage.addEventListener('pointercancel', () => { down = false; });
+  }
+});
+
+/* interactive 3D fanned TikTok deck ("наши тт") */
+$$('[data-tt-deck]').forEach(block => {
+  const deck = $('.tt-deck', block), numEl = $('.tt-num', block);
+  let ttCards = $$('.tt-card', deck);
+  const N = ttCards.length;
+  if (!N) return;
+  ttCards.forEach((c, i) => { c.dataset.i = i; });
+  const POSES = [
+    'translate3d(0,0,0) rotate(0deg) scale(1)',
+    'translate3d(14px,10px,0) rotate(4.2deg) scale(.95)',
+    'translate3d(-13px,16px,0) rotate(-3.8deg) scale(.91)',
+    'translate3d(0,20px,0) rotate(0deg) scale(.87)',
+  ];
+  function syncTT(autoPlayFront) {
+    ttCards.forEach((c, i) => {
+      const isFront = i === 0;
+      c.classList.toggle('active', isFront);
+      if (!c.classList.contains('flying')) {
+        c.style.zIndex = String(N - i);
+        c.style.transform = POSES[Math.min(i, POSES.length - 1)];
+        c.style.opacity = i === 0 ? '1' : i === 1 ? '.78' : i === 2 ? '.5' : '0';
+        c.style.pointerEvents = isFront ? 'auto' : 'none';
+      }
+      const v = $('video.vid', c);
+      if (v && !isFront) v.pause();
+    });
+    if (numEl) numEl.textContent = +ttCards[0].dataset.i + 1;
+    if (autoPlayFront) {
+      const fv = $('video.vid', ttCards[0]);
+      if (fv) { ensureVid(fv); fv.play().catch(() => {}); }
+      if (ttCards[1]) { const nv = $('video.vid', ttCards[1]); if (nv) ensureVid(nv); }
+    }
+  }
+  syncTT(false);
+
+  function stepTT(dir, sign = 1) {
+    const prevFront = ttCards[0];
+    const prevVid = $('video.vid', prevFront);
+    const carrySound = soundVideo === prevVid;
+    if (carrySound) setSound(prevVid, false, false);
+    if (dir > 0) {
+      prevFront.classList.add('flying');
+      ttCards.push(ttCards.shift());
+      prevFront.style.pointerEvents = 'none';
+      prevFront.style.zIndex = String(N + 4);
+      prevFront.style.transform = `translate3d(${sign * innerWidth * 1.05}px, 28px, 0) rotate(${sign * 24}deg)`;
+      prevFront.style.opacity = '0';
+      const r = deck.getBoundingClientRect();
+      burst(sign > 0 ? r.right - 20 : r.left + 20, r.top + r.height * .42, 8, 65);
+      syncTT(true);
+      setTimeout(() => {
+        prevFront.classList.add('drag');
+        prevFront.classList.remove('flying');
+        syncTT(false);
+        void prevFront.offsetWidth;
+        prevFront.classList.remove('drag');
+      }, 390);
+    } else {
+      const back = ttCards.pop();
+      ttCards.unshift(back);
+      back.classList.add('drag');
+      back.style.zIndex = String(N + 4);
+      back.style.transform = `translate3d(${-innerWidth * .88}px, 18px, 0) rotate(-20deg)`;
+      back.style.opacity = '0';
+      void back.offsetWidth;
+      back.classList.remove('drag');
+      syncTT(true);
+    }
+    if (carrySound) {
+      const nextVid = $('video.vid', ttCards[0]);
+      if (nextVid) setSound(nextVid, true, false);
+    }
+    vibrate(10);
+  }
+
+  $$('[data-tt-dir]', block).forEach(btn => btn.addEventListener('click', () => {
+    stepTT(+btn.dataset.ttDir, 1);
+  }));
+
+  let sx = 0, sy = 0, dx = 0, dy = 0, down = false, moved = false, front = null;
+  deck.addEventListener('pointerdown', e => {
+    if (e.target.closest('.snd')) return;
+    front = ttCards[0];
+    if (!front || !front.contains(e.target)) return;
+    down = true; moved = false; sx = e.clientX; sy = e.clientY; dx = dy = 0;
+  });
+  deck.addEventListener('pointermove', e => {
+    if (!down) return;
+    dx = e.clientX - sx; dy = e.clientY - sy;
+    if (!moved) {
+      if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) { down = false; syncTT(false); return; }
+      if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
+        moved = true; front.classList.add('drag');
+        try { front.setPointerCapture(e.pointerId); } catch (_) {}
+      } else return;
+    }
+    front.style.transform = `translate3d(${dx}px, ${dy * .3}px, 0) rotate(${dx / 15}deg)`;
+  });
+  const endDrag = cancel => {
+    if (!down) return; down = false;
+    front.classList.remove('drag');
+    if (!cancel && moved && Math.abs(dx) > 68) {
+      stepTT(1, Math.sign(dx) || 1);
+    } else {
+      syncTT(false);
+    }
+  };
+  deck.addEventListener('pointerup', () => endDrag(false));
+  deck.addEventListener('pointercancel', () => endDrag(true));
+});
 
 /* ============================================================
    FOOD STACK
@@ -786,6 +1238,8 @@ reels.addEventListener('scroll', () => {
 const stack = $('#stack');
 let cards = $$('.card', stack);
 const total = cards.length;
+const stackTotalEl = $('#stackTotal');
+if (stackTotalEl) stackTotalEl.textContent = total;
 const ROT = [0, -4, 3.5, -2.5, 2, -1.5, 1];
 cards.forEach((c, i) => {
   c.dataset.i = i;
@@ -796,7 +1250,7 @@ function layoutStack() {
     if (c.classList.contains('flying')) return;
     c.style.zIndex = String(total - i);
     const k = Math.min(i, 3);
-    c.style.transform = i === 0 ? 'rotate(0deg)' : `translateY(${k * 12}px) scale(${1 - k * .045}) rotate(${ROT[i]}deg)`;
+    c.style.transform = i === 0 ? 'rotate(0deg)' : `translateY(${k * 12}px) scale(${1 - k * .045}) rotate(${ROT[i % ROT.length]}deg)`;
     c.style.opacity = i < 4 ? '1' : '0';
     $$('.stamp', c).forEach(s => s.style.opacity = 0);
   });
@@ -897,7 +1351,7 @@ const nextPetStroke = makeDeck([
   'люблю когда ты меня гладишь 🖤',
   'самая ласковая девочка в мире ✨',
   'моё маленькое сердечко тает от тебя',
-  'мур-мур, какая же ты милая, Дашь 🖤'
+  'мур-мур, какая же ты милая, Дашуль 🖤'
 ]);
 const nextPetTap = makeDeck([
   'мяу, Дашуль 🖤',
@@ -917,7 +1371,7 @@ const nextPetTap = makeDeck([
   'передаю тебе миллион поцелуйчиков ❤️'
 ]);
 const nextPetFull = makeDeck([
-  'обожаю тебя, Дашь! 🖤',
+  'обожаю тебя, Дашуль! 🖤',
   'максимум мурчания! ты самая лучшая 🐾',
   'всё, я официально твой котик навечно 🖤',
   'передоз нежности! зацелую тебя ❤️',
