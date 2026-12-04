@@ -323,11 +323,12 @@ function fadeIn() {
   if (duckedByVideo || soundVideo || fadeRaf.has(audio) || audio.volume >= .99) return;
   fadeVol(audio, 1, 140);
 }
-function onStarted() {            // the track is really sounding: only now spend bandwidth on backups
+function onStarted() {            // only after track is already playing do we fetch full safety-net copy + next track
   startedOk = true;
-  prefetchTrack(cur).then(() => prefetchTrack(cur + 1));   // copy of what's playing + next track ready to go
+  armVideos();
+  prefetchTrack(cur).then(() => prefetchTrack(cur + 1));
 }
-function takeBlobIfFaster() {     // download finished while the stream is still buffering → the copy starts sooner
+function takeBlobIfFaster() {
   const cached = blobMap.get(TRACKS[cur].src);
   if (startedOk || audio.readyState >= 3 || !cached || sameUrl(audio.src, cached)) return false;
   setSrc(cached);
@@ -375,13 +376,11 @@ function loadTrack(i, autoplay) {
     playAudioElement(0);
   } else {
     wantPlay = false;
-    const cached = blobMap.get(t.src);
-    if (cached) setSrc(cached);
+    setSrc(trackUrl(cur));        // let <audio preload="auto"> buffer just the opening ~48KB (no heavy 1.5MB fetch race!)
   }
 }
-audio.preload = 'none';
+audio.preload = 'auto';
 loadTrack(0, false);
-prefetchTrack(0);
 
 audio.addEventListener('ended', () => {
   if (!opened || unlocking) return;
@@ -491,13 +490,8 @@ function unlockAudio() {
   unlocked = true;
   unlocking = true;
   const cached = blobMap.get(TRACKS[cur].src);
-  if (cached) {
-    audio.loop = false;
-    if (!sameUrl(audio.src, cached)) setSrc(cached);
-  } else {
-    audio.loop = true;
-    setSrc(SILENT_WAV);   // 0ms gesture unlock without competing against prefetchTrack(0)
-  }
+  if (cached && !sameUrl(audio.src, cached)) setSrc(cached);
+  audio.loop = false;
   audio.muted = true;
   const pr = audio.play();
   if (pr && pr.then) pr.then(() => {
@@ -505,15 +499,14 @@ function unlockAudio() {
       audio.pause();
       if (audio.currentTime > 0.08) try { audio.currentTime = 0; } catch (e) {}
     }
-    audio.loop = false;
     audio.muted = false;
     unlocking = false;
     const readyNow = blobMap.get(TRACKS[cur].src);
     if (!opened && readyNow && !sameUrl(audio.src, readyNow)) setSrc(readyNow);
+    if (opened && wantPlay && !duckedByVideo && audio.paused) playAudioElement(0);
   }).catch(() => {
     unlocked = false;
     unlocking = false;
-    audio.loop = false;
     audio.muted = false;
   });
 }
@@ -587,19 +580,17 @@ function openSite() {
   vibrate([30, 40, 70]);
   const r = gateHeart.getBoundingClientRect();
   burst(r.left + r.width / 2, r.top + r.height / 2, 28, 170);
-  const ready = blobMap.get(TRACKS[cur].src);
-  const target = ready || TRACKS[cur].src;
-  if (!sameUrl(audio.src, target)) setSrc(target);
-  playAudioElement(0);            // starts right away from RAM blob (or direct stream if still downloading)
+  if (!audio.src) setSrc(trackUrl(cur));
+  playAudioElement(0);
 
   gate.classList.add('open');
   document.body.classList.remove('locked');
   scrollTo(0, 0);
-  armVideos();
+  setTimeout(armVideos, 700);
   setTimeout(() => document.body.classList.add('go'), 80);
   setTimeout(() => gate.remove(), 1300);
   setTimeout(walk, 9000);
-  requestAnimationFrame(() => { buildThread(); revealCheck(); });
+  requestAnimationFrame(() => { paintScratch(); buildThread(); revealCheck(); });
 }
 
 function retryBlockedAudio(e) {
@@ -696,7 +687,7 @@ function revealCheck() {
 }
 const rio = new IntersectionObserver(es => es.forEach(e => {
   if (e.isIntersecting) showReveal(e.target);
-}), { threshold: .01, rootMargin: '90px 0px 90px 0px' });
+}), { threshold: .01, rootMargin: '280px 0px 280px 0px' });
 revealEls.forEach(el => rio.observe(el));
 
 /* helper: pick next phrase without immediate repeats */
@@ -931,6 +922,23 @@ function nudgeCompare() {
 let soundVideo = null, resumeMusic = false, fadingOutAudio = false, vidsArmed = false;
 const vids = $$('video.vid');
 const loadedVids = new Set();
+const activePlayVids = [];
+function playVidBounded(v) {
+  if (!v) return;
+  ensureVid(v, true);
+  if (!activePlayVids.includes(v)) activePlayVids.push(v);
+  while (activePlayVids.length > 2) {
+    const old = activePlayVids.shift();
+    if (old && old !== v && old !== soundVideo) old.pause();
+  }
+  v.play().catch(() => {});
+}
+function pauseVidTracked(v) {
+  if (!v) return;
+  const idx = activePlayVids.indexOf(v);
+  if (idx >= 0) activePlayVids.splice(idx, 1);
+  v.pause();
+}
 function applyPoster(v) {
   if (v && v.dataset.poster && !v.poster) v.poster = v.dataset.poster;
 }
@@ -942,7 +950,7 @@ function recycleFarVids(keep) {
     const r = ov.getBoundingClientRect();
     if (r.bottom < -1800 || r.top > innerHeight + 1800) {
       applyPoster(ov);
-      ov.pause();
+      pauseVidTracked(ov);
       ov.removeAttribute('src');
       try { ov.load(); } catch (e) {}
       delete ov.dataset.loaded;
@@ -963,7 +971,6 @@ function ensureVid(v, forPlay = false) {
   v.dataset.loaded = '1';
   v.preload = forPlay ? 'auto' : 'metadata';
   v.src = src;
-  try { v.load(); } catch (e) {}
   loadedVids.add(v);
   recycleFarVids(v);
 }
@@ -1040,16 +1047,18 @@ const vio = new IntersectionObserver(es => es.forEach(e => {
   const ttCard = v.closest('.tt-card');
   if (e.isIntersecting && e.intersectionRatio >= .6) {
     if (ttCard && !ttCard.classList.contains('active')) return;
-    ensureVid(v, true); v.play().catch(() => {});
+    playVidBounded(v);
   } else {
     if (soundVideo === v) setSound(v, false, true);
-    v.pause();
+    pauseVidTracked(v);
   }
 }), { threshold: [0, .6] });
 vids.forEach(v => {
   vio.observe(v);
   const box = v.parentElement, bar = $('.vbar', box);
-  v.addEventListener('timeupdate', () => { if (v.duration) bar.style.width = (v.currentTime / v.duration * 100) + '%'; });
+  v.addEventListener('timeupdate', () => {
+    if (v.duration) bar.style.transform = `scaleX(${(v.currentTime / v.duration).toFixed(4)})`;
+  });
   let lastTap = 0, timer = 0, bsx = 0, bsy = 0, boxDragged = false;
   box.addEventListener('pointerdown', e => { bsx = e.clientX; bsy = e.clientY; boxDragged = false; }, { passive: true });
   box.addEventListener('pointermove', e => { if (Math.hypot(e.clientX - bsx, e.clientY - bsy) > 10) boxDragged = true; }, { passive: true });
@@ -1089,10 +1098,10 @@ $$('[data-reels]').forEach(sec => {
       idx = i;
       dots.forEach((d, k) => d.classList.toggle('on', k === i));
       reelVids.forEach((rv, k) => {
-        if (k === i) { ensureVid(rv, true); rv.play().catch(() => {}); }
+        if (k === i) playVidBounded(rv);
         else {
           if (k === i + 1) ensureVid(rv, false);
-          rv.pause(); if (soundVideo === rv) setSound(rv, false, true);
+          pauseVidTracked(rv); if (soundVideo === rv) setSound(rv, false, true);
         }
       });
     }
@@ -1124,16 +1133,15 @@ $$('[data-switcher]').forEach(sw => {
     if (cap) cap.textContent = btn.dataset.swCap || '';
     if (btn.dataset.swGlow) sw.style.setProperty('--stage-glow', btn.dataset.swGlow);
     const keepSound = soundVideo === v;
-    if (bar) bar.style.width = '0%';
+    if (bar) bar.style.transform = 'scaleX(0)';
     if (tc) tc.textContent = '00:00';
     const thumb = $('img', btn);
     if (thumb && thumb.src) v.poster = thumb.src;
     v.dataset.src = btn.dataset.swSrc;
     delete v.dataset.loaded;
-    ensureVid(v, true);
+    playVidBounded(v);
     v.muted = !keepSound;
     if (keepSound) v.volume = 1;
-    v.play().catch(() => {});
     vibrate(8);
   }
   items.forEach((btn, idx) => btn.addEventListener('click', () => selectIdx(idx)));
@@ -1184,7 +1192,7 @@ $$('[data-tt-deck]').forEach(block => {
     if (numEl) numEl.textContent = +ttCards[0].dataset.i + 1;
     if (autoPlayFront) {
       const fv = $('video.vid', ttCards[0]);
-      if (fv) { ensureVid(fv, true); fv.play().catch(() => {}); }
+      if (fv) playVidBounded(fv);
       if (ttCards[1]) { const nv = $('video.vid', ttCards[1]); if (nv) ensureVid(nv, false); }
     }
   }
@@ -1687,23 +1695,30 @@ function buildThread() {
   const start = { x: W * .5, y: $('#hero').offsetHeight - 40 };
   const pts = [start, ...knots].filter((p, i, a) => i === 0 || p.y > a[i - 1].y);
   let d = `M ${start.x.toFixed(1)} ${start.y.toFixed(1)}`;
+  samples = [{ l: 0, x: start.x, y: start.y }];
+  tLen = 0;
+  let px = start.x, py = start.y;
   for (let i = 1; i < pts.length; i++) {
     const a = pts[i - 1], b = pts[i], dy = b.y - a.y;
-    d += ` C ${a.x.toFixed(1)} ${(a.y + dy * .48).toFixed(1)}, ${b.x.toFixed(1)} ${(b.y - dy * .48).toFixed(1)}, ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
+    const c1y = a.y + dy * .48, c2y = b.y - dy * .48;
+    d += ` C ${a.x.toFixed(1)} ${c1y.toFixed(1)}, ${b.x.toFixed(1)} ${c2y.toFixed(1)}, ${b.x.toFixed(1)} ${b.y.toFixed(1)}`;
+    const steps = Math.max(8, Math.ceil(Math.hypot(b.x - a.x, dy) / 24));
+    for (let s = 1; s <= steps; s++) {
+      const t = s / steps, u = 1 - t, tt = t * t, uu = u * u;
+      const w0 = uu * u, w1 = 3 * uu * t, w2 = 3 * u * tt, w3 = tt * t;
+      const x = w0 * a.x + w1 * a.x + w2 * b.x + w3 * b.x;
+      const y = w0 * a.y + w1 * c1y + w2 * c2y + w3 * b.y;
+      tLen += Math.hypot(x - px, y - py);
+      samples.push({ l: tLen, x, y });
+      px = x; py = y;
+    }
   }
   thread.setAttribute('viewBox', `0 0 ${W} ${H}`);
   thread.style.height = H + 'px';
   if (tglow) tglow.setAttribute('d', d);
   tpath.setAttribute('d', d);
-  tLen = tpath.getTotalLength();
   if (tglow) tglow.style.strokeDasharray = tLen;
   tpath.style.strokeDasharray = tLen;
-  samples = [];
-  const N = Math.max(200, Math.round(tLen / 20));
-  for (let k = 0; k <= N; k++) {
-    const l = tLen * k / N, pt = tpath.getPointAtLength(l);
-    samples.push({ l, x: pt.x, y: pt.y });
-  }
   updateThread();
 }
 function updateThread() {
@@ -1719,7 +1734,7 @@ function updateThread() {
   tip.style.opacity = s.l > 2 && s.l < tLen - 2 ? 1 : 0;
 }
 let rebuildT = 0;
-const rebuild = () => { clearTimeout(rebuildT); rebuildT = setTimeout(buildThread, 150); };
+const rebuild = () => { if (!opened) return; clearTimeout(rebuildT); rebuildT = setTimeout(buildThread, 180); };
 $$('img').forEach(img => { if (!img.complete) img.addEventListener('load', rebuild); });
 if ('ResizeObserver' in window) new ResizeObserver(rebuild).observe(main);
 (document.fonts ? document.fonts.ready : Promise.resolve()).then(rebuild);
@@ -1737,7 +1752,6 @@ function onScroll() {
   if (!pcatRunning) { pcatRunning = true; pcat.classList.add('run'); }
   clearTimeout(scrollT); scrollT = setTimeout(() => { pcatRunning = false; pcat.classList.remove('run'); }, 160);
   lastY = y;
-  revealCheck();
   updateThread();
 }
 addEventListener('scroll', () => { if (!ticking) { ticking = true; requestAnimationFrame(onScroll); } }, { passive: true });
